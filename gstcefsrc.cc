@@ -58,6 +58,17 @@ GST_DEBUG_CATEGORY_STATIC (cef_console_debug);
 #endif
 #define DEFAULT_LISTEN_FOR_JS_SIGNALS FALSE
 
+/* Chromium captures page audio a little behind what the page plays: 20 ms at
+ * first (kInitialCaptureDelay in services/audio/loopback_signal_provider.cc),
+ * and more for good whenever the page's audio comes in late. cefsrc reports
+ * at least that much latency, with AUDIO_LATENCY_HEADROOM for CEF to hand each
+ * packet over, and raises it once a packet leaves less than half of that. */
+#define AUDIO_LATENCY_INITIAL (20 * GST_MSECOND)
+#define AUDIO_LATENCY_HEADROOM (10 * GST_MSECOND)
+/* A packet this old is far behind for some other reason (a stalled process, a
+ * clock that doesn't match), and won't set the latency. */
+#define AUDIO_LATENCY_MAX (GST_SECOND)
+
 using CefStatus = enum : guint8 {
   // CEF was either unloaded successfully or not yet loaded.
   CEF_STATUS_NOT_LOADED = 0U,
@@ -401,6 +412,23 @@ class AudioHandler : public CefAudioHandler
 
     GST_BUFFER_PTS (buf) = gst_pts;
     GST_DEBUG_OBJECT (src, "audio pts %" G_GUINT64_FORMAT, gst_pts);
+
+    if (age > 0 && age < (gint64) AUDIO_LATENCY_MAX) {
+      GstClockTime latency = GST_CLOCK_TIME_NONE;
+
+      GST_OBJECT_LOCK (src);
+      if ((GstClockTime) age + AUDIO_LATENCY_HEADROOM / 2 > src->audio_latency)
+        latency = src->audio_latency = age + AUDIO_LATENCY_HEADROOM;
+      GST_OBJECT_UNLOCK (src);
+
+      if (GST_CLOCK_TIME_IS_VALID (latency)) {
+        GST_INFO_OBJECT (src, "Audio packet came %" GST_TIME_FORMAT " after "
+            "its capture, raising audio latency to %" GST_TIME_FORMAT,
+            GST_TIME_ARGS (age), GST_TIME_ARGS (latency));
+        gst_element_post_message (GST_ELEMENT (src),
+            gst_message_new_latency (GST_OBJECT (src)));
+      }
+    }
 
     g_mutex_lock (&src->queue_lock);
 
@@ -1144,6 +1172,9 @@ gst_cef_src_query (GstBaseSrc * base_src, GstQuery * query)
       if (src->fps_n) {
         latency = gst_util_uint64_scale (GST_SECOND, src->fps_d, src->fps_n);
         // FIXME: latency should be the time between CEF frame generation and gst create
+        GST_OBJECT_LOCK (src);
+        latency = MAX (latency, src->audio_latency);
+        GST_OBJECT_UNLOCK (src);
         GST_DEBUG_OBJECT (src, "Reporting latency: %" GST_TIME_FORMAT, GST_TIME_ARGS (latency));
         gst_query_set_latency (query, TRUE, latency, GST_CLOCK_TIME_NONE);
       }
@@ -1416,6 +1447,7 @@ gst_cef_src_init (GstCefSrc * src)
   g_cond_init(&src->queue_cond);
   src->queue = gst_queue_array_new (16);
   gst_queue_array_set_clear_func (src->queue, (GDestroyNotify) gst_buffer_unref);
+  src->audio_latency = AUDIO_LATENCY_INITIAL + AUDIO_LATENCY_HEADROOM;
 }
 
 static void
