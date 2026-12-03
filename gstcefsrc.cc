@@ -16,6 +16,8 @@
 
 #include <include/base/cef_bind.h>
 #include <include/base/cef_callback_helpers.h>
+#include <include/cef_trace.h>
+#include <include/cef_version.h>
 #include <include/wrapper/cef_closure_task.h>
 #include <include/wrapper/cef_message_router.h>
 
@@ -286,6 +288,29 @@ class RenderHandler : public CefRenderHandler
     IMPLEMENT_REFCOUNTING(RenderHandler);
 };
 
+/* How long before now CEF captured an audio packet it stamped @pts (in
+ * milliseconds), in nanoseconds: negative for a stamp ahead of now.
+ *
+ * CEF captures audio on base::TimeTicks, Chromium's monotonic clock, which
+ * CefNowFromSystemTraceTime() reads (in microseconds). From CEF 152 the stamp
+ * is that capture time itself. Up to CEF 151 it counts from
+ * base::TimeTicks::UnixEpoch(), the TimeTicks the Unix epoch fell on by the
+ * wall clock when Chromium first asked, worked out once per process: work it
+ * out once here too, rather than follow the wall clock, which can step since
+ * and would then shift every packet by the step. */
+static gint64
+audio_capture_age (int64_t pts)
+{
+#if CEF_VERSION_MAJOR >= 152
+  const gint64 epoch = 0;
+#else
+  static const gint64 epoch = CefNowFromSystemTraceTime () - g_get_real_time ();
+#endif
+  gint64 capture = epoch + pts * 1000;
+
+  return (CefNowFromSystemTraceTime () - capture) * 1000;
+}
+
 class AudioHandler : public CefAudioHandler
 {
   public:
@@ -347,17 +372,16 @@ class AudioHandler : public CefAudioHandler
 
     GstClock *clock = gst_element_get_clock (GST_ELEMENT (src));
     GstClockTime base_time = gst_element_get_base_time (GST_ELEMENT (src));
-    GstClockTime now_unix = g_get_real_time () * 1000; // nsec
+    gint64 age = audio_capture_age (pts);
     GstClockTime now_gst = gst_clock_get_time (clock);
-    GstClockTime cef_pts_unix = pts * 1000000; // pts is in msec
     GstClockTime capture_gst;
 
-    if (cef_pts_unix > now_unix) {
-      GstClockTime diff = cef_pts_unix - now_unix;
+    if (age < 0) {
+      GstClockTime diff = -age;
       capture_gst = now_gst + diff;
       GST_DEBUG_OBJECT (src, "diff %" G_GUINT64_FORMAT, diff);
     } else {
-      GstClockTime diff = now_unix - cef_pts_unix;
+      GstClockTime diff = age;
       if (now_gst > diff)
         capture_gst = now_gst - diff;
       else
